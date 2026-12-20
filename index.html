@@ -89,7 +89,7 @@ function startHost(){
   const mk=sid=>{const p=new Peer(sid||undefined);peer=p;
     p.on("open",pid=>{hostId=pid;try{localStorage.setItem("wcsg-hid",pid)}catch(e){}live=true;render()});
     p.on("error",e=>{if(e.type==="unavailable-id"){try{p.destroy()}catch(x){}mk(null)}else{status="Connection problem: "+e.type+". Check your internet and reload.";render()}});
-    p.on("connection",c=>{conns.push(c);c.on("data",d=>onMsg(d));c.on("open",()=>c.send({t:"state",g:snap()}));c.on("close",()=>{conns=conns.filter(x=>x!==c)})})};
+    p.on("connection",c=>{conns.push(c);c.on("data",d=>onMsg(d));c.on("open",()=>{c.send({t:"state",g:snap()});render()});c.on("close",()=>{conns=conns.filter(x=>x!==c);render()})})};
   mk(id);
 }
 function onMsg(d){
@@ -100,13 +100,22 @@ function onMsg(d){
 function startPlayer(){
   try{uid=localStorage.getItem("wcsg-uid");if(!uid){uid=Math.random().toString(36).slice(2);localStorage.setItem("wcsg-uid",uid)}}catch(e){uid=Math.random().toString(36).slice(2)}
   try{mine.answers=JSON.parse(localStorage.getItem("wcsg-ans-"+JOIN)||"{}")}catch(e){}
-  const connect=()=>{const p=new Peer();peer=p;
-    const retry=ms=>setTimeout(()=>{try{p.destroy()}catch(e){}connect()},ms);
-    p.on("open",()=>{const c=p.connect(JOIN,{reliable:true});conn=c;
-      c.on("open",()=>{if(mine.name)sendJoin()});
-      c.on("data",d=>{if(d.t==="state"){game={...game,...d.g};game.deadline=d.g.deadline?Date.now()+d.g.rem:0;live=true;render()}});
+  if(typeof Peer==="undefined"){status="The connection library didn't load. Try another browser or turn off content blockers.";render();return}
+  let stage=1;
+  const say=(n,m)=>{stage=n;status="Step "+n+" of 3: "+m;render()};
+  const connect=()=>{
+    say(1,"contacting the connection service…");
+    let p;try{p=new Peer()}catch(e){status="This browser can't make the connection ("+e.message+")";render();return}
+    peer=p;let done=false;
+    const retry=ms=>{if(done)return;done=true;setTimeout(()=>{try{p.destroy()}catch(e){}connect()},ms)};
+    const to=setTimeout(()=>{if(!live){status="Still stuck at step "+stage+" of 3. "+(stage===1?"This network may be blocking the connection service. Try mobile data instead of Wi-Fi.":stage===2?"Found the service but not the host. Make sure the host screen is open and try again.":"Linked to the host but no data came back. The network may be blocking direct connections. Try mobile data.");render();retry(6000)}},12000);
+    p.on("open",()=>{say(2,"finding the host screen…");const c=p.connect(JOIN,{reliable:true});conn=c;
+      c.on("open",()=>{say(3,"connected, waiting for the game…");if(mine.name)sendJoin()});
+      c.on("data",d=>{if(d.t==="state"){clearTimeout(to);game={...game,...d.g};game.deadline=d.g.deadline?Date.now()+d.g.rem:0;live=true;render()}});
+      c.on("error",e=>{status="Link error: "+e.type;render();retry(4000)});
       c.on("close",()=>{live=false;status="Disconnected. Reconnecting…";render();retry(2500)})});
-    p.on("error",e=>{live=false;status="Can't reach the host screen ("+e.type+"). Make sure it's open.";render();retry(4000)})};
+    p.on("disconnected",()=>{if(!live){status="Lost the connection service. Retrying…";render();retry(3000)}});
+    p.on("error",e=>{live=false;status=e.type==="peer-unavailable"?"The host screen isn't online. Ask the host to reload it and rescan the new QR code.":"Can't connect ("+e.type+"). Retrying…";render();retry(4000)})};
   connect();
 }
 const sendJoin=()=>{if(conn&&conn.open)conn.send({t:"join",uid,name:mine.name,team:mine.team,answers:mine.answers})};
@@ -155,7 +164,7 @@ function renderHost(a){
   const top=h("div","top");top.append(h("h1",null,"The Worst-Case Survival Game — Alaska Railroad Edition"));
   const s1=h("div","score");s1.append("Team Points: ",h("span",null,game.score));
   const s2=h("div","score");s2.append("Diesel Decisions: ",h("span",null,game.mistakes));
-  top.append(s1,s2);a.append(top);
+  top.append(s1,s2);top.append(h("div","small","Connection service: online · Phones connected: "+conns.filter(c=>c.open).length));a.append(top);
   const w=h("div","wrap"),main=h("div"),side=h("div","side"),st=stepObj(),ph=game.phase;
   if(!game.type||ph==="lobby")lobbyView(main);
   else if(ph==="summary")summaryView(main);
