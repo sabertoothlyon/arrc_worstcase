@@ -3,7 +3,7 @@
 <title>Worst-Case Survival Game: Alaska Railroad Polling Edition</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <style>
 :root{--y:#f7c600;--d:#1a1a1a;--r:#ff4136;--g:#2ecc40;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 *{box-sizing:border-box}
@@ -64,7 +64,8 @@ const GROUPS={"Emergencies":["weather","emergency_scenarios","mod","medical","me
 const $=s=>document.querySelector(s);
 function h(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
 const JOIN=new URLSearchParams(location.search).get("join"),PLAYER=!!JOIN,L="ABCD",TYPING=["nm","tin","srch"];
-let uid=null,host=!PLAYER,live=false,hostId=null,conn=null,peer=null,conns=[],status="Connecting…",draft="",draftTeam="";
+const BROKERS=["wss://broker.hivemq.com:8884/mqtt","wss://broker.emqx.io:8084/mqtt","wss://test.mosquitto.org:8081/mqtt"];
+let uid=null,host=!PLAYER,live=false,hostId=null,conn=null,hc=[],up=new Set(),status="Connecting…",draft="",draftTeam="";
 let game={type:null,step:0,phase:"lobby",run:0,score:0,mistakes:0,ord:[0,1,2,3],deadline:0,secs:30,teams:[],ans:null,res:{}};
 let votes={},mine={name:"",team:"",answers:{}};
 try{mine.name=localStorage.getItem("wcsg-name")||"";mine.team=localStorage.getItem("wcsg-team")||""}catch(e){}
@@ -75,7 +76,7 @@ const stepObj=()=>{const c=cur();return c&&c.steps[game.step]};
 const shuf=n=>{const a=[...Array(n).keys()];for(let i=n-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
 const pts=p=>Object.entries(p.answers||{}).filter(([k,a])=>game.res&&game.res[k]===a.i).length;
 const snap=()=>({...game,rem:game.deadline?game.deadline-Date.now():0});
-const bcast=()=>{conns=conns.filter(c=>c.open);conns.forEach(c=>c.send({t:"state",g:snap()}))};
+const bcast=()=>{const s=JSON.stringify({t:"state",g:snap()});hc.forEach(c=>{if(c.connected)c.publish("wcsg/"+hostId+"/state",s,{retain:true})})};
 const saveHost=()=>{try{localStorage.setItem("wcsg-host",JSON.stringify({game,votes}))}catch(e){}};
 const setGame=p=>{game={...game,...p};saveHost();bcast();render()};
 const dl=()=>game.secs?Date.now()+game.secs*1000:0;
@@ -85,14 +86,19 @@ const bestOf=(t,s)=>{const st=scenarios[t][0].steps[s];return st.options[KEY[t][
 function init(){render();PLAYER?startPlayer():startHost()}
 function startHost(){
   try{const s=JSON.parse(localStorage.getItem("wcsg-host")||"null");if(s){game={...game,...s.game};votes=s.votes||{}}}catch(e){}
-  let id=null;try{id=localStorage.getItem("wcsg-hid")}catch(e){}
-  const mk=sid=>{const p=new Peer(sid||undefined);peer=p;
-    p.on("open",pid=>{hostId=pid;try{localStorage.setItem("wcsg-hid",pid)}catch(e){}live=true;render()});
-    p.on("error",e=>{if(e.type==="unavailable-id"){try{p.destroy()}catch(x){}mk(null)}else{status="Connection problem: "+e.type+". Check your internet and reload.";render()}});
-    p.on("connection",c=>{conns.push(c);c.on("data",d=>onMsg(d));c.on("open",()=>{c.send({t:"state",g:snap()});render()});c.on("close",()=>{conns=conns.filter(x=>x!==c);render()})})};
-  mk(id);
+  try{hostId=localStorage.getItem("wcsg-hid")}catch(e){}
+  if(!hostId||hostId.length<10){hostId=Math.random().toString(16).slice(2,10)+Math.random().toString(16).slice(2,8);try{localStorage.setItem("wcsg-hid",hostId)}catch(e){}}
+  if(typeof mqtt==="undefined"){status="The connection library didn't load. Check your internet or content blockers.";render();return}
+  BROKERS.forEach(u=>{
+    const c=mqtt.connect(u,{clientId:"wcsgH-"+Math.random().toString(16).slice(2,10),reconnectPeriod:3000,connectTimeout:8000});
+    c.on("connect",()=>{c.subscribe("wcsg/"+hostId+"/up");up.add(u);live=true;bcast();render()});
+    c.on("close",()=>{up.delete(u);render()});
+    c.on("message",(tp,m)=>{try{onMsg(JSON.parse(m.toString()))}catch(e){}});
+    c.on("error",()=>{});hc.push(c)});
+  setTimeout(()=>{if(!live){status="Can't reach any connection service from this network. It may block secure websockets.";render()}},12000);
 }
 function onMsg(d){
+  if(d.t==="hello"){bcast();return}
   if(d.t==="join"&&d.uid)votes[d.uid]={name:String(d.name||"").slice(0,24),team:String(d.team||"").slice(0,30),answers:d.answers||{}};
   else if(d.t==="ans"&&votes[d.uid]&&game.phase==="vote"&&d.k===key()&&(!game.deadline||Date.now()<game.deadline+2000))votes[d.uid].answers[d.k]={i:d.i};
   saveHost();render();
@@ -100,26 +106,28 @@ function onMsg(d){
 function startPlayer(){
   try{uid=localStorage.getItem("wcsg-uid");if(!uid){uid=Math.random().toString(36).slice(2);localStorage.setItem("wcsg-uid",uid)}}catch(e){uid=Math.random().toString(36).slice(2)}
   try{mine.answers=JSON.parse(localStorage.getItem("wcsg-ans-"+JOIN)||"{}")}catch(e){}
-  if(typeof Peer==="undefined"){status="The connection library didn't load. Try another browser or turn off content blockers.";render();return}
-  let stage=1;
-  const say=(n,m)=>{stage=n;status="Step "+n+" of 3: "+m;render()};
-  const connect=()=>{
-    say(1,"contacting the connection service…");
-    let p;try{p=new Peer()}catch(e){status="This browser can't make the connection ("+e.message+")";render();return}
-    peer=p;let done=false;
-    const retry=ms=>{if(done)return;done=true;setTimeout(()=>{try{p.destroy()}catch(e){}connect()},ms)};
-    const to=setTimeout(()=>{if(!live){status="Still stuck at step "+stage+" of 3. "+(stage===1?"This network may be blocking the connection service. Try mobile data instead of Wi-Fi.":stage===2?"Found the service but not the host. Make sure the host screen is open and try again.":"Linked to the host but no data came back. The network may be blocking direct connections. Try mobile data.");render();retry(6000)}},12000);
-    p.on("open",()=>{say(2,"finding the host screen…");const c=p.connect(JOIN,{reliable:true});conn=c;
-      c.on("open",()=>{say(3,"connected, waiting for the game…");if(mine.name)sendJoin()});
-      c.on("data",d=>{if(d.t==="state"){clearTimeout(to);game={...game,...d.g};game.deadline=d.g.deadline?Date.now()+d.g.rem:0;live=true;render()}});
-      c.on("error",e=>{status="Link error: "+e.type;render();retry(4000)});
-      c.on("close",()=>{live=false;status="Disconnected. Reconnecting…";render();retry(2500)})});
-    p.on("disconnected",()=>{if(!live){status="Lost the connection service. Retrying…";render();retry(3000)}});
-    p.on("error",e=>{live=false;status=e.type==="peer-unavailable"?"The host screen isn't online. Ask the host to reload it and rescan the new QR code.":"Can't connect ("+e.type+"). Retrying…";render();retry(4000)})};
-  connect();
+  if(typeof mqtt==="undefined"){status="The connection library didn't load. Try another browser or turn off content blockers.";render();return}
+  let bi=0;
+  const say=(n,m)=>{status="Step "+n+" of 2: "+m;render()};
+  const tryBroker=()=>{
+    if(bi>=BROKERS.length){status="Couldn't reach any connection service from this network. Try mobile data.";render();setTimeout(()=>{bi=0;tryBroker()},6000);return}
+    const url=BROKERS[bi++];say(1,"contacting connection service "+bi+" of "+BROKERS.length+"…");
+    let ok=false,moved=false;
+    const c=mqtt.connect(url,{clientId:"wcsgP-"+Math.random().toString(16).slice(2,10),reconnectPeriod:0,connectTimeout:7000});
+    const next=()=>{if(moved)return;moved=true;clearTimeout(to);try{c.end(true)}catch(e){}tryBroker()};
+    const to=setTimeout(()=>{if(!ok)next()},8000);
+    c.on("connect",()=>{ok=true;clearTimeout(to);conn=c;say(2,"looking for the host screen…");
+      c.subscribe("wcsg/"+JOIN+"/state",()=>{c.publish("wcsg/"+JOIN+"/up",JSON.stringify({t:"hello",uid}));if(mine.name)sendJoin()});
+      setTimeout(()=>{if(!live){status="Connected, but no host screen answered. Ask the host to reload their page and rescan the QR code.";render()}},10000)});
+    c.on("message",(tp,m)=>{try{const d=JSON.parse(m.toString());if(d.t==="state"){game={...game,...d.g};game.deadline=d.g.deadline?Date.now()+d.g.rem:0;live=true;render()}}catch(e){}});
+    c.on("close",()=>{if(!ok)next();else if(!moved){moved=true;live=false;status="Disconnected. Reconnecting…";render();setTimeout(()=>{bi=0;tryBroker()},2500)}});
+    c.on("error",()=>{});
+  };
+  tryBroker();
 }
-const sendJoin=()=>{if(conn&&conn.open)conn.send({t:"join",uid,name:mine.name,team:mine.team,answers:mine.answers})};
-function sendAns(k,i){mine.answers[k]={i};try{localStorage.setItem("wcsg-ans-"+JOIN,JSON.stringify(mine.answers))}catch(e){}if(conn&&conn.open)conn.send({t:"ans",uid,k,i})}
+const sendJoin=()=>{if(conn&&conn.connected)conn.publish("wcsg/"+JOIN+"/up",JSON.stringify({t:"join",uid,name:mine.name,team:mine.team,answers:mine.answers}))};
+function sendAns(k,i){mine.answers[k]={i};try{localStorage.setItem("wcsg-ans-"+JOIN,JSON.stringify(mine.answers))}catch(e){}if(conn&&conn.connected)conn.publish("wcsg/"+JOIN+"/up",JSON.stringify({t:"ans",uid,k,i}))}
+setInterval(()=>{if(host&&live&&game.phase==="vote"&&game.deadline)bcast()},2000);
 
 function remain(){return game.deadline?Math.max(0,Math.ceil((game.deadline-Date.now())/1000)):null}
 function timerEl(){const r=remain();if(game.phase!=="vote"||r==null)return null;const t=h("div","timer"+(r<=5?" low":""),r>0?r:"Time!");t.id="tm";return t}
@@ -164,7 +172,7 @@ function renderHost(a){
   const top=h("div","top");top.append(h("h1",null,"The Worst-Case Survival Game — Alaska Railroad Edition"));
   const s1=h("div","score");s1.append("Team Points: ",h("span",null,game.score));
   const s2=h("div","score");s2.append("Diesel Decisions: ",h("span",null,game.mistakes));
-  top.append(s1,s2);top.append(h("div","small","Connection service: online · Phones connected: "+conns.filter(c=>c.open).length));a.append(top);
+  top.append(s1,s2);top.append(h("div","small","Connection services online: "+up.size+" of "+BROKERS.length+" · Players joined: "+Object.values(votes).filter(p=>p.name).length));a.append(top);
   const w=h("div","wrap"),main=h("div"),side=h("div","side"),st=stepObj(),ph=game.phase;
   if(!game.type||ph==="lobby")lobbyView(main);
   else if(ph==="summary")summaryView(main);
